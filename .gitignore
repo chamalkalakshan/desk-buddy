@@ -1,0 +1,4 @@
+# compiled helper; rebuild with helpers/build.sh
+helpers/lock-notify
+# local backup copies
+*.bak-*
