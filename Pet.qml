@@ -571,17 +571,37 @@ Scope {
     }
     Timer {
         // Hyprland tells us when something changes (below); this is only a slow safety net
-        interval: 20000; running: pet.enabled; repeat: true; triggeredOnStart: true
+        interval: 20000; running: pet.enabled && !pet.onKde; repeat: true; triggeredOnStart: true   // KDE: told by KWin (below)
         onTriggered: if (!wsProc.running) wsProc.running = true
     }
     // niri: Noctalia's lock / unlock hooks write "locked" or "unlocked" into this file
     FileView {
         id: lockFile
-        path: pet.shell.niri ? Quickshell.env("HOME") + "/.local/state/desk-widgets/lock-state" : ""
+        path: pet.onNiri ? pet.stateDir + "/lock-state" : ""
         watchChanges: true
         printErrors: false
         onFileChanged: reload()
         onLoaded: pet.locked = text().trim() === "locked"
+    }
+    // KDE Plasma: helpers/kwin-watch loads a small KWin script (helpers/kwin/desk-buddy.js)
+    // and prints one JSON line per change: {"empty", "loneLeft"} for the current desktop and
+    // {"locked"} from the screen saver. It also writes KDE's colours for the host shell.
+    property bool kwOk: true
+    Timer { id: kwBack; interval: 5000; onTriggered: pet.kwOk = true }
+    Process {
+        running: pet.enabled && pet.onKde && pet.kwOk
+        command: ["python3", Quickshell.shellPath("helpers/kwin-watch")]
+        onExited: { pet.kwOk = false; kwBack.restart() }
+        stdout: SplitParser {
+            onRead: line => {
+                try {
+                    const m = JSON.parse(line);
+                    if (typeof m.empty === "boolean") pet.emptyWs = m.empty;
+                    if (typeof m.loneLeft === "number") pet.loneLeft = m.loneLeft;
+                    if (typeof m.locked === "boolean") pet.locked = m.locked;
+                } catch (e) {}
+            }
+        }
     }
     function recheck() { wsSoon.restart() }
     Timer { id: wsSoon; interval: 150; onTriggered: if (!wsProc.running) wsProc.running = true; else wsSoon.restart() }
@@ -654,7 +674,7 @@ Scope {
         WlrLayershell.layer: pet.shell.preview ? WlrLayer.Overlay : WlrLayer.Bottom
         WlrLayershell.namespace: "desk-pet"
         WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
-        exclusionMode: ExclusionMode.Ignore
+        exclusionMode: pet.onKde ? ExclusionMode.Normal : ExclusionMode.Ignore   // KDE: stand on the panel, not behind it
         color: "transparent"
         mask: Region { item: hitBox }    // only the creature takes clicks, the rest passes through
 
