@@ -7,6 +7,10 @@ running when it starts.
 This is the buddy from [desk-widgets](https://github.com/chamalkalakshan/desk-widgets) on its own,
 without the widget cards.
 
+| | |
+|---|---|
+| ![The buddy saying a line in its dialog box](docs/buddy-talking.png) | ![The buddy waving hello](docs/buddy-hello.png) |
+
 ## What it does
 
 - **It talks** in a little game-style dialog box that types each line out: cute lines, silly lines,
