@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""desk-buddy helper for KDE Plasma 6 (started by Pet.qml on KDE).
+
+- Loads helpers/kwin/desk-buddy.js into KWin; the script calls Report() here
+  over D-Bus whenever windows on the current desktop change.
+- Watches the screen saver for lock / unlock.
+- Writes the Plasma colour scheme (~/.config/kdeglobals) as
+  ~/.local/state/desk-buddy/kde-scheme.json, in the layout shell.qml reads.
+
+Prints one JSON line per change on stdout:
+  {"empty": bool, "loneLeft": px, "windows": n}   current desktop
+  {"locked": bool}                                 screen lock
+Unloads the KWin script again when it stops.
+"""
+import configparser
+import json
+import os
+import signal
+import sys
+
+import dbus
+import dbus.service
+from dbus.mainloop.glib import DBusGMainLoop
+from gi.repository import GLib
+
+SERVICE = "io.github.chamalkalakshan.DeskBuddy"
+PLUGIN = "desk-buddy"
+HERE = os.path.dirname(os.path.abspath(__file__))
+SCRIPT = os.path.join(HERE, "kwin", "desk-buddy.js")
+STATE = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "desk-buddy")
+KDEGLOBALS = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "kdeglobals")
+
+
+def out(obj):
+    try:
+        print(json.dumps(obj), flush=True)
+    except BrokenPipeError:          # the buddy went away
+        os._exit(0)
+
+
+class Service(dbus.service.Object):
+    last = None
+
+    @dbus.service.method(SERVICE, in_signature="s", out_signature="")
+    def Report(self, text):
+        if text != self.last:
+            self.last = text
+            try:
+                out(json.loads(text))
+            except ValueError:
+                pass
+
+
+# ---------- colours ----------
+# Plasma colour roles -> the Material-style names the buddy uses
+ROLES = {
+    "surface": ("Colors:Window", "BackgroundNormal"),
+    "onSurface": ("Colors:Window", "ForegroundNormal"),
+    "onSurfaceVariant": ("Colors:Window", "ForegroundInactive"),
+    "outlineVariant": ("Colors:Window", "BackgroundAlternate"),
+    "primary": ("Colors:Selection", "BackgroundNormal"),
+    "onPrimaryContainer": ("Colors:Selection", "ForegroundNormal"),
+    "primaryContainer": ("Colors:Button", "BackgroundNormal"),
+    "secondary": ("Colors:View", "DecorationHover"),
+    "tertiary": ("Colors:View", "ForegroundVisited"),
+    "surfaceContainerHighest": ("Colors:View", "BackgroundAlternate"),
+    "error": ("Colors:View", "ForegroundNegative"),
+}
+colours_mtime = None
+
+
+def write_colours():
+    global colours_mtime
+    try:
+        mtime = os.stat(KDEGLOBALS).st_mtime
+    except OSError:
+        return True
+    if mtime == colours_mtime:
+        return True
+    colours_mtime = mtime
+    cp = configparser.RawConfigParser(strict=False, interpolation=None)
+    cp.optionxform = str
+    try:
+        cp.read(KDEGLOBALS)
+    except configparser.Error:
+        return True
+    cols = {}
+    for name, (sect, key) in ROLES.items():
+        try:
+            rgb = [int(v) for v in cp.get(sect, key).split(",")[:3]]
+            cols[name] = "%02x%02x%02x" % tuple(rgb)
+        except (configparser.Error, ValueError, TypeError):
+            pass
+    if not cols:
+        return True
+    bg = cols.get("surface", "202020")
+    lum = sum(int(bg[i:i + 2], 16) for i in (0, 2, 4)) / 3
+    data = json.dumps({"name": "kde", "mode": "light" if lum > 128 else "dark", "colours": cols})
+    os.makedirs(STATE, exist_ok=True)
+    dst = os.path.join(STATE, "kde-scheme.json")
+    try:
+        if open(dst).read() == data:
+            return True
+    except OSError:
+        pass
+    with open(dst + ".tmp", "w") as f:
+        f.write(data)
+    os.replace(dst + ".tmp", dst)
+    return True                      # keep the GLib timeout running
+
+
+def main():
+    DBusGMainLoop(set_as_default=True)
+    bus = dbus.SessionBus()
+    try:
+        name = dbus.service.BusName(SERVICE, bus, do_not_queue=True)
+    except dbus.exceptions.NameExistsException:
+        sys.exit("another desk-buddy kwin-watch is running")
+    Service(bus, "/")
+
+    # screen lock
+    def locked(active):
+        out({"locked": bool(active)})
+    bus.add_signal_receiver(locked, "ActiveChanged", "org.freedesktop.ScreenSaver")
+    try:
+        ss = dbus.Interface(bus.get_object("org.freedesktop.ScreenSaver", "/ScreenSaver"),
+                            "org.freedesktop.ScreenSaver")
+        locked(ss.GetActive())
+    except dbus.DBusException:
+        out({"locked": False})
+
+    # the KWin script
+    scripting = dbus.Interface(bus.get_object("org.kde.KWin", "/Scripting"), "org.kde.kwin.Scripting")
+
+    def unload():
+        try:
+            scripting.unloadScript(PLUGIN)
+        except dbus.DBusException:
+            pass
+    unload()
+    scripting.loadScript(SCRIPT, PLUGIN)
+    scripting.start()
+
+    write_colours()
+    GLib.timeout_add_seconds(3, write_colours)
+
+    loop = GLib.MainLoop()
+
+    def stop(*_):
+        unload()
+        loop.quit()
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, stop)
+    loop.run()
+    del name
+
+
+if __name__ == "__main__":
+    main()
